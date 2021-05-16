@@ -1,49 +1,51 @@
-# Using the official Python Docker image as default
-image: "python"
-
+# You can override the included template(s) by including variable overrides
+# SAST customization: https://docs.gitlab.com/ee/user/application_security/sast/#customizing-the-sast-settings
+# Secret Detection customization: https://docs.gitlab.com/ee/user/application_security/secret_detection/#customizing-settings
+# Note that environment variables can be set in several places
+# See https://docs.gitlab.com/ee/ci/variables/#priority-of-environment-variables
+image: python
 before_script:
-  - python --version
-  - uname -a
-  - apt-get update
-  - apt-get install -y libldap2-dev libsasl2-dev
-  - "[ -r requirements.txt ] && pip install -r requirements.txt"
-  - pip install tox
-
+- python --version
+- uname -a
+- apt-get update
+- apt-get install -y libldap2-dev libsasl2-dev
+- "[ -r requirements.txt ] && pip install -r requirements.txt"
+- pip install tox
 stages:
-  - Test
-  - Publish
-
+- Test
+- Publish
+- test
 unit_test:
   stage: Test
   script:
-    - tox
+  - tox
   artifacts:
     paths:
-      - htmlcov/
-
+    - htmlcov/
 unit_test:3.8:
-  image: "python:3.8"
+  image: python:3.8
   stage: Test
   script:
-    - tox
-
+  - tox
 unit_test:3.7:
-  image: "python:3.7"
+  image: python:3.7
   stage: Test
   script:
-    - tox
-
+  - tox
 pages:
   stage: Publish
   dependencies:
-    - unit_test
+  - unit_test
   script:
-    - mkdir -p public
-    - mv htmlcov public/
+  - mkdir -p public
+  - mv htmlcov public/
   artifacts:
     paths:
-      - public/htmlcov
+    - public/htmlcov
     expire_in: 30 days
   only:
-    - master
-
+  - master
+sast:
+  stage: Test
+include:
+- template: Security/SAST.gitlab-ci.yml
