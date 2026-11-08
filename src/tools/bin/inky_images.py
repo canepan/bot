@@ -129,8 +129,8 @@ def create_html_index(img_dir="."):
     file_list = []
     for root, dirs, files in Path(img_dir).walk():
         for file in files:
-            if file.endswith(('.png', '.jpg', '.jpeg')):
-                file_path = os.path.join(root, file)
+            if str(file).endswith(('.png', '.jpg', '.jpeg')):
+                file_path = root / file
                 # resized_path = resize_image(file_path)
                 # file_list.append((file_path, resized_path))
                 file_list.append((file_path, file_path))
