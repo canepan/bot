@@ -15,6 +15,7 @@ dependencies = [
     'dnspython',
     'docker',
     'eyed3',
+    'mutagen',
     'netifaces-plus',
     'paramiko',
     'ping3',

@@ -1,55 +1,54 @@
 #!/mnt/opt/nicola/tools/bin/python3
-"""Report MP3 files whose ID3 tags are empty or don't match their path.
+"""Report music files (MP3, FLAC, M4A) whose tags are empty or don't match their path.
 
 Expected layout (spaces, underscores and dashes are interchangeable):
 
-    <artist>/<year>-<album>/[cd<N>|disc<N>|disk<N>/]<track>-<title>.mp3
+    <artist>/<year>-<album>/[cd<N>|disc<N>|disk<N>/]<track>-<title>.<mp3|flac|m4a>
 
 For each file it reports:
 - path problems: album directory without year, disc directory not named cdN/discN/diskN,
   file name not in the <track>-<title> form;
 - empty tags: artist, album, title, track, year and, inside a numbered disc directory, disc number;
 - tags differing from the path (case, accents, apostrophes and separators are ignored).
-At the end it prints the eyeD3 commands that fill the empty tags from the path.
+At the end it lists the empty tags that can be filled from the path; --fix writes them.
 
 Config file (TOML, `~/.config/tags-report/config.toml`), CLI options override it:
 
     exclude = ["@eaDir", "#recycle"]
-    commands = false
 """
 
 from __future__ import annotations
 
 import fnmatch
-import logging
 import re
-import shlex
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import Any, Iterable, Iterator
 
 import click
-import eyed3
+import mutagen
 
 from tools.libs.config import ClickConfigReader
 
 APP_NAME = 'tags-report'
+AUDIO_EXTENSIONS = ('.mp3', '.flac', '.m4a')
 DEFAULT_EXCLUDES = ('@eaDir',)
 SEPARATORS = r'[-_\s]'
 ALBUM_DIR_RE = re.compile(rf'^(\d{{4}}){SEPARATORS}+(.+)$')
 DISC_DIR_RE = re.compile(rf'^(?:cd|dis[ck]){SEPARATORS}*(\d*)$', re.IGNORECASE)
 FILE_NAME_RE = re.compile(rf'^(\d+){SEPARATORS}+(.+)$')
 LOOSE_FILE_NAME_RE = re.compile(r'^(\d+)[-_.\s]*(.*)$')
-# eyeD3 option setting each checked field
-EYED3_OPTIONS = {
+# mutagen "easy" key of each checked field, the same for ID3, Vorbis comments (FLAC) and MP4 atoms
+TAG_KEYS = {
     'artist': 'artist',
     'album': 'album',
     'title': 'title',
-    'track': 'track',
-    'year': 'release-year',
-    'disc': 'disc-num',
+    'track': 'tracknumber',
+    'year': 'date',
+    'disc': 'discnumber',
 }
+NUMBER_RE = re.compile(r'^\s*(\d+)')
 
 
 def tidy(text: str) -> str:
@@ -149,29 +148,41 @@ class FileReport:
     missing: dict[str, Value] = field(default_factory=dict)
     differences: list[str] = field(default_factory=list)
 
-    def fix_command(self) -> str | None:
-        """eyeD3 command setting the empty tags whose value is known from the path."""
-        args = [f'--{EYED3_OPTIONS[name]} {shlex.quote(str(value))}' for name, value in self.missing.items() if value]
-        return f'eyeD3 {" ".join(args)} {shlex.quote(str(self.path))}' if args else None
+    @property
+    def fixes(self) -> dict[str, Value]:
+        """Empty tags whose value is known from the path."""
+        return {name: value for name, value in self.missing.items() if value}
 
 
-def tag_values(tag: Any, song: Song) -> list[tuple[str, Value, Value]]:
+def read_tag(tags: Any, name: str) -> Value:
+    """Value of a checked field from mutagen "easy" tags: text for artist/album/title, else the leading number.
+
+    >>> read_tag({'tracknumber': ['3/12']}, 'track'), read_tag({'date': ['1999-05-01']}, 'year')
+    (3, 1999)
+    >>> read_tag({'title': ['', ' ']}, 'title') is None, read_tag(None, 'artist') is None
+    (True, True)
+    """
+    values = [v for v in (tags or {}).get(TAG_KEYS[name], []) if str(v).strip()]
+    if not values:
+        return None
+    if name in ('artist', 'album', 'title'):
+        return str(values[0])
+    match = NUMBER_RE.match(str(values[0]))
+    return int(match.group(1)) if match else None
+
+
+def tag_values(tags: Any, song: Song) -> list[tuple[str, Value, Value]]:
     """(field, tag value, expected value) for each checked field."""
-    if tag is None:
-        actual: list[Value] = [None] * 5
-    else:
-        date = tag.getBestDate()
-        actual = [tag.artist, tag.album, tag.title, tag.track_num.count, date.year if date else None]
-    values = list(
-        zip(
-            ('artist', 'album', 'title', 'track', 'year'),
-            actual,
-            (song.artist, song.album, song.name, song.track, song.year),
-        )
-    )
+    expected: dict[str, Value] = {
+        'artist': song.artist,
+        'album': song.album,
+        'title': song.name,
+        'track': song.track,
+        'year': song.year,
+    }
     if song.disc is not None:
-        values.append(('disc', tag.disc_num.count if tag else None, song.disc))
-    return values
+        expected['disc'] = song.disc
+    return [(name, read_tag(tags, name), value) for name, value in expected.items()]
 
 
 def same(actual: Value, expected: Value) -> bool:
@@ -184,29 +195,41 @@ def check_file(path: Path) -> FileReport:
     song = Song(str(path.absolute()))
     report = FileReport(path, problems=list(song.problems))
     try:
-        audiofile = eyed3.load(path)
-    except Exception as e:
+        audio = mutagen.File(path, easy=True)
+    except (mutagen.MutagenError, OSError) as e:
         report.problems.append(f'cannot read: {e!r}')
         return report
-    if audiofile is None:
-        report.problems.append('not recognised as an MP3 file')
+    if audio is None:
+        report.problems.append('not recognised as an audio file')
         return report
-    if audiofile.tag is None:
-        report.problems.append('no ID3 tag')
-    for name, actual, expected in tag_values(audiofile.tag, song):
-        if actual in (None, '', 0):
+    if audio.tags is None:
+        report.problems.append('no tags')
+    for name, actual, expected in tag_values(audio.tags, song):
+        if actual in (None, 0):
             report.missing[name] = expected
         elif expected is not None and not same(actual, expected):
             report.differences.append(f'{name} {actual!r} != {expected!r}')
     return report
 
 
-def find_mp3s(top: Path, excludes: Iterable[str] = DEFAULT_EXCLUDES) -> Iterator[Path]:
-    """MP3 files under `top` (case-insensitive extension), skipping any path component matching `excludes`."""
+def write_tags(path: Path, values: dict[str, Value]) -> None:
+    """Set the given fields, creating the tag block if the file has none."""
+    audio = mutagen.File(path, easy=True)
+    if audio.tags is None:
+        audio.add_tags()
+    for name, value in values.items():
+        audio[TAG_KEYS[name]] = str(value)
+    audio.save()
+
+
+def find_audio_files(top: Path, excludes: Iterable[str] = DEFAULT_EXCLUDES) -> Iterator[Path]:
+    """Music files under `top` (case-insensitive extension), skipping any path component matching `excludes`."""
     excludes = tuple(excludes)
     for path in sorted(top.rglob('*')):
         parts = path.relative_to(top).parts
-        if path.suffix.lower() != '.mp3' or any(fnmatch.fnmatch(p, pattern) for p in parts for pattern in excludes):
+        if path.suffix.lower() not in AUDIO_EXTENSIONS or any(
+            fnmatch.fnmatch(p, pattern) for p in parts for pattern in excludes
+        ):
             continue
         if path.is_file():
             yield path
@@ -222,31 +245,36 @@ def find_mp3s(top: Path, excludes: Iterable[str] = DEFAULT_EXCLUDES) -> Iterator
     show_default=True,
     help='Glob of file or directory names to skip; repeatable, replaces the default.',
 )
-@click.option(
-    '--commands/--no-commands', default=True, show_default=True, help='Print eyeD3 commands filling empty tags.'
-)
+@click.option('--fix', is_flag=True, help='Write the empty tags that can be filled from the path.')
 @click.argument('sources', nargs=-1, type=click.Path(exists=True, path_type=Path))
-def main(sources: tuple[Path, ...], exclude: tuple[str, ...], commands: bool) -> None:
-    """Check the MP3 files in SOURCES (directories, scanned recursively, or files; default: current directory)."""
-    eyed3.log.setLevel(logging.ERROR)
+def main(sources: tuple[Path, ...], exclude: tuple[str, ...], fix: bool) -> None:
+    """Check the music files in SOURCES (directories, scanned recursively, or files; default: current directory)."""
     counts = {'files': 0, 'missing': 0, 'differences': 0, 'problems': 0}
-    fixes = []
+    reports = []
     for source in sources or (Path('.'),):
-        for mp3 in find_mp3s(source, exclude) if source.is_dir() else [source]:
-            report = check_file(mp3)
+        for audio_file in find_audio_files(source, exclude) if source.is_dir() else [source]:
+            report = check_file(audio_file)
             counts['files'] += 1
             for line in report.problems + report.differences:
-                click.echo(f'{mp3} - {line}')
+                click.echo(f'{audio_file} - {line}')
             if report.missing:
-                click.echo(f'{mp3}: missing {", ".join(report.missing)}')
+                click.echo(f'{audio_file}: missing {", ".join(report.missing)}')
             counts['missing'] += bool(report.missing)
             counts['differences'] += bool(report.differences)
             counts['problems'] += bool(report.problems)
-            fix = report.fix_command()
-            if fix:
-                fixes.append(fix)
-    if commands and fixes:
-        click.echo('\n'.join(fixes))
+            if report.fixes:
+                reports.append(report)
+    if reports:
+        click.echo('Fixes:' if fix else 'Fixes (dry run, use --fix to write them):')
+    for report in reports:
+        values = ', '.join(f'{name}={value!r}' for name, value in report.fixes.items())
+        if fix:
+            try:
+                write_tags(report.path, report.fixes)
+            except (mutagen.MutagenError, OSError) as e:
+                click.echo(f'{report.path}: cannot set {values}: {e!r}')
+                continue
+        click.echo(f'{report.path}: {"set" if fix else "would set"} {values}')
     click.echo(
         f'Checked {counts["files"]} files: {counts["missing"]} with empty tags, '
         f'{counts["differences"]} with mismatching tags, {counts["problems"]} with path or read problems'
