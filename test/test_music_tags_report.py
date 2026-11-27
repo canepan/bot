@@ -100,7 +100,7 @@ def test_check_file_ok(library, ext):
     path = library(f'The_Artist/1999-The_Album/01-My_Song-Live.{ext}', **FULL_TAGS)
     report = check_file(path)
     assert (report.problems, report.missing, report.differences) == ([], {}, [])
-    assert report.fixes == {}
+    assert report.fixes() == {}
 
 
 @pytest.mark.parametrize('ext', EXTENSIONS)
@@ -109,7 +109,7 @@ def test_check_file_missing(library, ext):
     report = check_file(path)
     assert report.problems == []
     assert report.missing == {'artist': 'The Artist', 'title': "It's Me", 'year': 1999, 'disc': 2}
-    assert report.fixes == report.missing
+    assert report.fixes() == report.missing
 
 
 @pytest.mark.parametrize('ext', EXTENSIONS)
@@ -216,9 +216,65 @@ def test_song_not_utf8(raw_path, encoding, expected_artist, expected_name, expec
     assert song.problems[-1] == f'path is not valid UTF-8 (decoded as {encoding})'
 
 
-def test_fixes_skip_guessed():
-    report = FileReport(Path('x.mp3'), missing={'artist': 'Måns', 'album': 'Album', 'year': None}, guessed={'artist'})
-    assert report.fixes == {'album': 'Album'}
+@pytest.mark.parametrize(
+    'overwrite,expected_fixes,expected_description',
+    (
+        ((), {'album': 'Album'}, "album='Album'"),
+        (('title',), {'album': 'Album', 'title': 'Morna'}, "album='Album', title='Morna' (was 'Track 5')"),
+        (
+            ('title', 'artist', 'track'),
+            {'album': 'Album', 'title': 'Morna'},
+            "album='Album', title='Morna' (was 'Track 5')",
+        ),
+    ),
+)
+def test_fixes(overwrite, expected_fixes, expected_description):
+    report = FileReport(
+        Path('x.mp3'),
+        missing={'artist': 'Måns', 'album': 'Album', 'year': None},
+        mismatched={'title': ('Track 5', 'Morna')},
+        guessed={'artist'},
+    )
+    fixes = report.fixes(overwrite)
+    assert fixes == expected_fixes
+    assert report.describe(fixes) == expected_description
+    assert report.differences == ["title 'Track 5' != 'Morna'"]
+
+
+@pytest.mark.parametrize(
+    'extra_args,config,expected_line,expected_title',
+    (
+        (['--fix'], None, None, 'Track 5'),
+        (['--fix', '--overwrite', 'title', '-n'], None, "would set title='Morna' (was 'Track 5')", 'Track 5'),
+        (['--fix', '-o', 'title'], None, "set title='Morna' (was 'Track 5')", 'Morna'),
+        (['--fix'], 'overwrite = ["title"]\n', "set title='Morna' (was 'Track 5')", 'Morna'),
+    ),
+)
+def test_main_overwrite(library, tmp_path, extra_args, config, expected_line, expected_title):
+    path = library(
+        'Artist/2003-Album/05 - Morna.mp3',
+        artist='Artist',
+        album='Album',
+        title='Track 5',
+        tracknumber='5',
+        date='2003',
+    )
+    config_file = tmp_path / 'config.toml'
+    config_file.write_text(config or '')
+    result = CliRunner().invoke(main, ['--config', str(config_file), *extra_args, str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert "05 - Morna.mp3 - title 'Track 5' != 'Morna'" in result.output
+    if expected_line:
+        assert f'05 - Morna.mp3: {expected_line}' in result.output
+    else:
+        assert 'set ' not in result.output
+    assert mutagen.File(path, easy=True)['title'] == [expected_title]
+
+
+def test_main_overwrite_invalid(tmp_path):
+    result = CliRunner().invoke(main, ['--overwrite', 'genre', str(tmp_path)])
+    assert result.exit_code == 2
+    assert "'genre' is not one of" in result.output
 
 
 def test_plan_renames():

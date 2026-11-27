@@ -16,12 +16,14 @@ bytes decoded with --path-encoding (default cp1252), so "M\\xe5ns" compares equa
 
 --fix fills the empty tags from the path and renames the non-UTF-8 files and directories to UTF-8;
 tags guessed from a non-UTF-8 name are not written (rerun after the rename).
+--overwrite FIELD (repeatable) makes --fix also replace the FIELD tags that differ from the path.
 --fix --dry-run prints the changes instead, with the renames as bash `mv` commands.
 
 Config file (TOML, `~/.config/tags-report/config.toml`), CLI options override it:
 
     exclude = ["@eaDir", "#recycle"]
     path-encoding = "cp850"
+    overwrite = ["title"]
 """
 
 from __future__ import annotations
@@ -225,14 +227,27 @@ class FileReport:
     problems: list[str] = field(default_factory=list)
     # empty tag -> value expected from the path (None if unknown)
     missing: dict[str, Value] = field(default_factory=dict)
-    differences: list[str] = field(default_factory=list)
+    # tag differing from the path -> (tag value, expected value)
+    mismatched: dict[str, tuple[Value, Value]] = field(default_factory=dict)
     # fields whose expected value was decoded from a non-UTF-8 name: compared, but not written
     guessed: set[str] = field(default_factory=set)
 
     @property
-    def fixes(self) -> dict[str, Value]:
-        """Empty tags whose value is known from the path."""
-        return {name: value for name, value in self.missing.items() if value and name not in self.guessed}
+    def differences(self) -> list[str]:
+        return [f'{name} {actual!r} != {expected!r}' for name, (actual, expected) in self.mismatched.items()]
+
+    def fixes(self, overwrite: Iterable[str] = ()) -> dict[str, Value]:
+        """Empty tags whose value is known from the path, plus the mismatching tags of the `overwrite` fields."""
+        values = {name: value for name, value in self.missing.items() if value}
+        values.update({name: expected for name, (_, expected) in self.mismatched.items() if name in overwrite})
+        return {name: value for name, value in values.items() if name not in self.guessed}
+
+    def describe(self, fixes: dict[str, Value]) -> str:
+        """name=value list, with the value being replaced for mismatching tags."""
+        return ', '.join(
+            f'{name}={value!r}' + (f' (was {self.mismatched[name][0]!r})' if name in self.mismatched else '')
+            for name, value in fixes.items()
+        )
 
 
 def read_tag(tags: Any, name: str) -> Value:
@@ -289,7 +304,7 @@ def check_file(path: Path, encoding: str = DEFAULT_PATH_ENCODING) -> FileReport:
         if actual in (None, 0):
             report.missing[name] = expected
         elif expected is not None and not same(actual, expected):
-            report.differences.append(f'{name} {actual!r} != {expected!r}')
+            report.mismatched[name] = (actual, expected)
     return report
 
 
@@ -345,14 +360,21 @@ def check_encoding(ctx: click.Context, param: click.Parameter, value: str) -> st
         raise click.BadParameter(f'unknown encoding {value!r}', ctx=ctx, param=param) from None
 
 
-def apply_fixes(reports: list[FileReport], renames: list[tuple[Path, Path]], encoding: str, dry_run: bool) -> None:
-    """Write the missing tags, then rename (paths change after it); with dry_run only print them."""
+def apply_fixes(
+    reports: list[FileReport],
+    renames: list[tuple[Path, Path]],
+    encoding: str,
+    dry_run: bool,
+    overwrite: Iterable[str] = (),
+) -> None:
+    """Write the missing (and `overwrite`) tags, then rename (paths change after it); with dry_run only print them."""
     for report in reports:
         display = recover(str(report.path), encoding)
-        values = ', '.join(f'{name}={value!r}' for name, value in report.fixes.items())
+        fixes = report.fixes(overwrite)
+        values = report.describe(fixes)
         if not dry_run:
             try:
-                write_tags(report.path, report.fixes)
+                write_tags(report.path, fixes)
             except (mutagen.MutagenError, OSError) as e:
                 click.echo(f'{display}: cannot set {values}: {e!r}')
                 continue
@@ -388,9 +410,23 @@ def apply_fixes(reports: list[FileReport], renames: list[tuple[Path, Path]], enc
     help='Single-byte encoding of file names that are not valid UTF-8 (e.g. latin-1, cp850, mac-roman).',
 )
 @click.option('--fix', is_flag=True, help='Write the empty tags known from the path, rename non-UTF-8 names.')
+@click.option(
+    '--overwrite',
+    '-o',
+    multiple=True,
+    type=click.Choice(list(TAG_KEYS)),
+    help='With --fix, also replace this tag when it differs from the path; repeatable.',
+)
 @click.option('--dry-run', '-n', is_flag=True, help='Only print what --fix would do (renames as mv commands).')
 @click.argument('sources', nargs=-1, type=click.Path(exists=True, path_type=Path))
-def main(sources: tuple[Path, ...], exclude: tuple[str, ...], path_encoding: str, fix: bool, dry_run: bool) -> None:
+def main(
+    sources: tuple[Path, ...],
+    exclude: tuple[str, ...],
+    path_encoding: str,
+    fix: bool,
+    overwrite: tuple[str, ...],
+    dry_run: bool,
+) -> None:
     """Check the music files in SOURCES (directories, scanned recursively, or files; default: current directory)."""
     counts = {'files': 0, 'missing': 0, 'differences': 0, 'problems': 0}
     reports = []
@@ -408,12 +444,12 @@ def main(sources: tuple[Path, ...], exclude: tuple[str, ...], path_encoding: str
             counts['missing'] += bool(report.missing)
             counts['differences'] += bool(report.differences)
             counts['problems'] += bool(report.problems)
-            if report.fixes:
+            if report.fixes(overwrite):
                 reports.append(report)
             files.append((top, audio_file))
     renames = plan_renames(files, path_encoding)
     if fix or dry_run:
-        apply_fixes(reports, renames, path_encoding, dry_run)
+        apply_fixes(reports, renames, path_encoding, dry_run, overwrite)
     elif reports or renames:
         click.echo(f'{len(reports)} files with tags to fill, {len(renames)} names to rename: see --fix --dry-run')
     click.echo(
