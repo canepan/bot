@@ -7,20 +7,30 @@ Expected layout (spaces, underscores and dashes are interchangeable):
 
 For each file it reports:
 - path problems: album directory without year, disc directory not named cdN/discN/diskN,
-  file name not in the <track>-<title> form;
+  file name not in the <track>-<title> form, names that are not valid UTF-8;
 - empty tags: artist, album, title, track, year and, inside a numbered disc directory, disc number;
 - tags differing from the path (case, accents, apostrophes and separators are ignored).
-At the end it lists the empty tags that can be filled from the path; --fix writes them.
+
+Names that are not valid UTF-8 (e.g. Latin-1 from old Windows/Samba copies) have their invalid
+bytes decoded with --path-encoding (default cp1252), so "M\\xe5ns" compares equal to "Måns".
+
+--fix fills the empty tags from the path and renames the non-UTF-8 files and directories to UTF-8;
+tags guessed from a non-UTF-8 name are not written (rerun after the rename).
+--fix --dry-run prints the changes instead, with the renames as bash `mv` commands.
 
 Config file (TOML, `~/.config/tags-report/config.toml`), CLI options override it:
 
     exclude = ["@eaDir", "#recycle"]
+    path-encoding = "cp850"
 """
 
 from __future__ import annotations
 
+import codecs
 import fnmatch
+import os
 import re
+import shlex
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
@@ -49,6 +59,58 @@ TAG_KEYS = {
     'disc': 'discnumber',
 }
 NUMBER_RE = re.compile(r'^\s*(\d+)')
+DEFAULT_PATH_ENCODING = 'cp1252'
+# bytes of a file name that are not valid UTF-8 are decoded by Python as lone surrogates (PEP 383)
+UNDECODABLE_RE = re.compile('[\udc80-\udcff]')
+SHELL_SAFE_BYTES = frozenset(range(0x20, 0x7F)) - set(b"'\\")
+
+
+def is_undecodable(text: str) -> bool:
+    """True for text coming from a file name that is not valid UTF-8.
+
+    >>> is_undecodable(os.fsdecode(b'M\\xe5ns')), is_undecodable('Måns')
+    (True, False)
+    """
+    return bool(UNDECODABLE_RE.search(text))
+
+
+def recover(text: str, encoding: str = DEFAULT_PATH_ENCODING) -> str:
+    """Decode the bytes of a file name that are not valid UTF-8 with a single-byte `encoding`
+    (Latin-1 for bytes it doesn't define); valid UTF-8 parts are kept.
+
+    >>> recover(os.fsdecode(b'Caf\\xe9 M\\xc3\\xa5ns \\x80\\x81'))
+    'Café Måns €\\x81'
+    >>> recover(os.fsdecode(b'Bj\\x94rk'), 'cp850')
+    'Björk'
+    """
+    if not is_undecodable(text):
+        return text
+    raw = os.fsencode(text)
+    out = []
+    while raw:
+        try:
+            out.append(raw.decode('utf-8'))
+            break
+        except UnicodeDecodeError as e:
+            out.append(raw[: e.start].decode('utf-8'))
+            for byte in raw[e.start : e.end]:
+                try:
+                    out.append(bytes([byte]).decode(encoding))
+                except UnicodeDecodeError:
+                    out.append(bytes([byte]).decode('latin-1'))
+            raw = raw[e.end :]
+    return ''.join(out)
+
+
+def shell_quote(text: str) -> str:
+    """Quote for bash, writing the bytes of a non-UTF-8 name as $'\\xNN'.
+
+    >>> shell_quote("It's"), shell_quote(os.fsdecode(b"M\\xe5n's"))
+    ('\\'It\\'"\\'"\\'s\\'', "$'M\\\\xe5n\\\\x27s'")
+    """
+    if not is_undecodable(text):
+        return shlex.quote(text)
+    return "$'" + ''.join(chr(b) if b in SHELL_SAFE_BYTES else f'\\x{b:02x}' for b in os.fsencode(text)) + "'"
 
 
 def tidy(text: str) -> str:
@@ -82,9 +144,13 @@ def _album_index(dirs: tuple[str, ...]) -> int:
 
 @dataclass
 class Song:
-    """Tag values expected for a file, derived from its path; `problems` lists layout deviations."""
+    """Tag values expected for a file, derived from its path; `problems` lists layout deviations.
+
+    `guessed` lists the fields taken from a non-UTF-8 part of the path, decoded with `encoding`.
+    """
 
     path: str
+    encoding: str = DEFAULT_PATH_ENCODING
     artist: str | None = field(init=False, default=None)
     album: str | None = field(init=False, default=None)
     year: int | None = field(init=False, default=None)
@@ -92,20 +158,33 @@ class Song:
     track: int | None = field(init=False, default=None)
     name: str | None = field(init=False, default=None)
     problems: list[str] = field(init=False, default_factory=list)
+    guessed: set[str] = field(init=False, default_factory=set)
 
     def __post_init__(self) -> None:
-        path = PurePath(self.path)
-        dirs = path.parent.parts
+        parts = PurePath(self.path).parts
+        undecodable = [is_undecodable(part) for part in parts]
+        names = [recover(part, self.encoding) for part in parts]
+        dirs, stem = tuple(names[:-1]), PurePath(names[-1]).stem
         album_index = _album_index(dirs)
         if album_index == -2:
             self._parse_disc_dir(dirs[-1])
+            self._guess(undecodable[-2], 'disc')
         if len(dirs) >= -album_index:
             self._parse_album_dir(dirs[album_index])
+            self._guess(undecodable[album_index - 1], 'album', 'year')
         if len(dirs) > -album_index:
             self.artist = tidy(dirs[album_index - 1])
+            self._guess(undecodable[album_index - 2], 'artist')
         else:
             self.problems.append('no artist directory')
-        self._parse_file_name(path.stem)
+        self._parse_file_name(stem)
+        self._guess(undecodable[-1], 'title', 'track')
+        if any(undecodable):
+            self.problems.append(f'path is not valid UTF-8 (decoded as {self.encoding})')
+
+    def _guess(self, undecodable: bool, *fields: str) -> None:
+        if undecodable:
+            self.guessed.update(fields)
 
     def _parse_disc_dir(self, name: str) -> None:
         match = DISC_DIR_RE.match(name)
@@ -147,11 +226,13 @@ class FileReport:
     # empty tag -> value expected from the path (None if unknown)
     missing: dict[str, Value] = field(default_factory=dict)
     differences: list[str] = field(default_factory=list)
+    # fields whose expected value was decoded from a non-UTF-8 name: compared, but not written
+    guessed: set[str] = field(default_factory=set)
 
     @property
     def fixes(self) -> dict[str, Value]:
         """Empty tags whose value is known from the path."""
-        return {name: value for name, value in self.missing.items() if value}
+        return {name: value for name, value in self.missing.items() if value and name not in self.guessed}
 
 
 def read_tag(tags: Any, name: str) -> Value:
@@ -191,9 +272,9 @@ def same(actual: Value, expected: Value) -> bool:
     return actual == expected
 
 
-def check_file(path: Path) -> FileReport:
-    song = Song(str(path.absolute()))
-    report = FileReport(path, problems=list(song.problems))
+def check_file(path: Path, encoding: str = DEFAULT_PATH_ENCODING) -> FileReport:
+    song = Song(str(path.absolute()), encoding)
+    report = FileReport(path, problems=list(song.problems), guessed=set(song.guessed))
     try:
         audio = mutagen.File(path, easy=True)
     except (mutagen.MutagenError, OSError) as e:
@@ -222,6 +303,28 @@ def write_tags(path: Path, values: dict[str, Value]) -> None:
     audio.save()
 
 
+def plan_renames(files: Iterable[tuple[Path, Path]], encoding: str = DEFAULT_PATH_ENCODING) -> list[tuple[Path, Path]]:
+    """(old, new) renames making the non-UTF-8 names under each (top, file) pair valid UTF-8.
+
+    Deepest first, so each rename happens while its parent still has the old name.
+    """
+    targets = set()
+    for top, path in files:
+        parts = path.relative_to(top).parts
+        for depth, part in enumerate(parts, start=1):
+            if is_undecodable(part):
+                targets.add(top.joinpath(*parts[:depth]))
+    ordered = sorted(targets, key=lambda p: (-len(p.parts), os.fsencode(p)))
+    return [(old, old.with_name(recover(old.name, encoding))) for old in ordered]
+
+
+def rename(old: Path, new: Path) -> None:
+    """Rename without replacing an existing file or directory."""
+    if os.path.lexists(new):
+        raise FileExistsError(f'{recover(str(new))} already exists')
+    old.rename(new)
+
+
 def find_audio_files(top: Path, excludes: Iterable[str] = DEFAULT_EXCLUDES) -> Iterator[Path]:
     """Music files under `top` (case-insensitive extension), skipping any path component matching `excludes`."""
     excludes = tuple(excludes)
@@ -235,6 +338,38 @@ def find_audio_files(top: Path, excludes: Iterable[str] = DEFAULT_EXCLUDES) -> I
             yield path
 
 
+def check_encoding(ctx: click.Context, param: click.Parameter, value: str) -> str:
+    try:
+        return codecs.lookup(value).name
+    except LookupError:
+        raise click.BadParameter(f'unknown encoding {value!r}', ctx=ctx, param=param) from None
+
+
+def apply_fixes(reports: list[FileReport], renames: list[tuple[Path, Path]], encoding: str, dry_run: bool) -> None:
+    """Write the missing tags, then rename (paths change after it); with dry_run only print them."""
+    for report in reports:
+        display = recover(str(report.path), encoding)
+        values = ', '.join(f'{name}={value!r}' for name, value in report.fixes.items())
+        if not dry_run:
+            try:
+                write_tags(report.path, report.fixes)
+            except (mutagen.MutagenError, OSError) as e:
+                click.echo(f'{display}: cannot set {values}: {e!r}')
+                continue
+        click.echo(f'{display}: {"would set" if dry_run else "set"} {values}')
+    if renames and dry_run:
+        click.echo('# rename to UTF-8 (bash):')
+    for old, new in renames:
+        if dry_run:
+            click.echo(f'mv -n -- {shell_quote(str(old))} {shell_quote(str(new))}')
+            continue
+        try:
+            rename(old, new)
+            click.echo(f'renamed {recover(str(old), encoding)!r}')
+        except OSError as e:
+            click.echo(f'cannot rename {recover(str(old), encoding)!r}: {e}')
+
+
 @click.command()
 @ClickConfigReader(APP_NAME).option(envvar='TAGS_REPORT_CONFIG')
 @click.option(
@@ -245,36 +380,42 @@ def find_audio_files(top: Path, excludes: Iterable[str] = DEFAULT_EXCLUDES) -> I
     show_default=True,
     help='Glob of file or directory names to skip; repeatable, replaces the default.',
 )
-@click.option('--fix', is_flag=True, help='Write the empty tags that can be filled from the path.')
+@click.option(
+    '--path-encoding',
+    default=DEFAULT_PATH_ENCODING,
+    show_default=True,
+    callback=check_encoding,
+    help='Single-byte encoding of file names that are not valid UTF-8 (e.g. latin-1, cp850, mac-roman).',
+)
+@click.option('--fix', is_flag=True, help='Write the empty tags known from the path, rename non-UTF-8 names.')
+@click.option('--dry-run', '-n', is_flag=True, help='Only print what --fix would do (renames as mv commands).')
 @click.argument('sources', nargs=-1, type=click.Path(exists=True, path_type=Path))
-def main(sources: tuple[Path, ...], exclude: tuple[str, ...], fix: bool) -> None:
+def main(sources: tuple[Path, ...], exclude: tuple[str, ...], path_encoding: str, fix: bool, dry_run: bool) -> None:
     """Check the music files in SOURCES (directories, scanned recursively, or files; default: current directory)."""
     counts = {'files': 0, 'missing': 0, 'differences': 0, 'problems': 0}
     reports = []
+    files = []
     for source in sources or (Path('.'),):
+        top = source if source.is_dir() else source.parent
         for audio_file in find_audio_files(source, exclude) if source.is_dir() else [source]:
-            report = check_file(audio_file)
+            report = check_file(audio_file, path_encoding)
+            display = recover(str(audio_file), path_encoding)
             counts['files'] += 1
             for line in report.problems + report.differences:
-                click.echo(f'{audio_file} - {line}')
+                click.echo(f'{display} - {line}')
             if report.missing:
-                click.echo(f'{audio_file}: missing {", ".join(report.missing)}')
+                click.echo(f'{display}: missing {", ".join(report.missing)}')
             counts['missing'] += bool(report.missing)
             counts['differences'] += bool(report.differences)
             counts['problems'] += bool(report.problems)
             if report.fixes:
                 reports.append(report)
-    if reports:
-        click.echo('Fixes:' if fix else 'Fixes (dry run, use --fix to write them):')
-    for report in reports:
-        values = ', '.join(f'{name}={value!r}' for name, value in report.fixes.items())
-        if fix:
-            try:
-                write_tags(report.path, report.fixes)
-            except (mutagen.MutagenError, OSError) as e:
-                click.echo(f'{report.path}: cannot set {values}: {e!r}')
-                continue
-        click.echo(f'{report.path}: {"set" if fix else "would set"} {values}')
+            files.append((top, audio_file))
+    renames = plan_renames(files, path_encoding)
+    if fix or dry_run:
+        apply_fixes(reports, renames, path_encoding, dry_run)
+    elif reports or renames:
+        click.echo(f'{len(reports)} files with tags to fill, {len(renames)} names to rename: see --fix --dry-run')
     click.echo(
         f'Checked {counts["files"]} files: {counts["missing"]} with empty tags, '
         f'{counts["differences"]} with mismatching tags, {counts["problems"]} with path or read problems'
