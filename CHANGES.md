@@ -1,3 +1,41 @@
+## v0.1.5
+New tools:
+* add `net-watch` (macOS only): monitor network reachability; supports HTTP checks,
+  `--kill`, statistics, and installing/uninstalling itself as a service
+* add `tcp-persist-monitor` (`tcp_persist_monitor.py`): monitor a persistent TCP/HTTP
+  endpoint; `--no-tls`, treats any HTTP reply as alive, runs optional pre/post scripts
+* add `merge-rrd`: merge multiple `.rrd` files into one; handles different locales and
+  can read from `speedtest.log`
+* add `inky-images`: convert images for an InkyFrame display; click-based, accepts
+  `@file` input dir lists, crafts titles, and can build an `index.html`
+* add `list-veths` (`list_docker_veths.py`): list Docker veth interfaces with a rich
+  table of network traffic (depends on docker)
+* add `dir-sync`: reconcile directories over ssh
+* add `prenotami-auto`
+* add `home_network_topology` (markdown and drawio)
+
+Improvements:
+* `tags-report` (`music_tags_report.py`): switch to mutagen to support FLAC and M4A;
+  add `--fix` to correct tags and `--overwrite` to replace mismatching ones; decode and
+  rename non-UTF-8 file names; check disc directories and file names, treating
+  separators as equal; add a config file and `--dry-run`
+* `vpn-manager`: support a config file via the new `config.py`/`TyperConfigReader`,
+  plus general cleanup
+* `remote_diff.py`: use paramiko instead of shelling out to `ssh cat`, handle missing
+  files better, add tests
+* `slapd_log.py`: support the Python 3.13 C json decoder
+* `ka-status`: wait longer for data to appear
+* `qsm`: support any interface also when run locally
+
+Packaging & CI:
+* move to ruff and drop Python 3.10, pudb, and old dependencies
+* move `tox.ini` into `pyproject.toml` and update the GitHub workflow
+* switch the GitLab CI to ruff and `pyproject.toml`, fix the old TOML library usage
+* add ldap build dependencies and force their install in the GitHub workflow
+* `pyproject.toml`: drop rumps from the `all` extra; require setuptools 77.0.3 for the
+  PEP 639 `project.license` format
+* `setup.cfg`: flake8/black compatibility
+* add an `AGENTS.md` to help LLMs with coding in this repo
 ## v0.1.4
 * `ssh-cert-manager`: add an interactive menu (run with no sub-command) alongside the
   existing `fetch`/`sign`/`list`/`check` sub-commands
