@@ -42,6 +42,7 @@ license = "MIT"
 ldap = [ "python-ldap" ]
 mac = [ "rumps" ]
 media = [ "Pillow" ]
+prenotami = [ "playwright", "python-dotenv" ]
 all = [ "python-ldap", "Pillow" ]
 
 [project.scripts]
@@ -62,7 +63,7 @@ list-veths = "tools.bin.list_docker_veths:main"
 merge-rrd = "tools.bin.merge_rrd:main"
 net-watch = "tools.bin.net_watch:main [mac]"
 openvpn-log = "tools.bin.openvpn_log:main"
-prenotami-auto = "tools.bin.prenotami_auto:main"
+prenotami-auto = "tools.bin.prenotami_auto:main [prenotami]"
 qsm = "tools.bin.quick_service_map:main"
 "remote_diff.py" = "tools.bin.remote_diff:main"
 "sdiff.py" = "tools.bin.sdiff:main"
