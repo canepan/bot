@@ -46,11 +46,15 @@ from tools.libs.config import ClickConfigReader
 APP_NAME = 'tags-report'
 AUDIO_EXTENSIONS = ('.mp3', '.flac', '.m4a')
 DEFAULT_EXCLUDES = ('@eaDir',)
+# strict separators for the well-formed <year>-<album>, cdN and <track>-<title> layout
 SEPARATORS = r'[-_\s]'
+# lenient separators for the loose fallback and for comparison: also '.' and '/' (the latter can't
+# appear in a path component, so only a tag carries it, e.g. "AC/DC" against the "AC-DC" directory)
+SOFT_SEPARATORS = r'[-_./\s]'
 ALBUM_DIR_RE = re.compile(rf'^(\d{{4}}){SEPARATORS}+(.+)$')
 DISC_DIR_RE = re.compile(rf'^(?:cd|dis[ck]){SEPARATORS}*(\d*)$', re.IGNORECASE)
 FILE_NAME_RE = re.compile(rf'^(\d+){SEPARATORS}+(.+)$')
-LOOSE_FILE_NAME_RE = re.compile(r'^(\d+)[-_.\s]*(.*)$')
+LOOSE_FILE_NAME_RE = re.compile(rf'^(\d+){SOFT_SEPARATORS}*(.*)$')
 # mutagen "easy" key of each checked field, the same for ID3, Vorbis comments (FLAC) and MP4 atoms
 TAG_KEYS = {
     'artist': 'artist',
@@ -116,12 +120,14 @@ def shell_quote(text: str) -> str:
 
 
 def tidy(text: str) -> str:
-    """Underscores to spaces, collapse whitespace.
+    """Collapse separators (dash, dot, slash, underscore, whitespace) to single spaces.
 
     >>> tidy(' My_Title  è ')
     'My Title è'
+    >>> tidy('Greatest-Hits'), tidy('AC/DC'), tidy('Vol.2')
+    ('Greatest Hits', 'AC DC', 'Vol 2')
     """
-    return re.sub(r'[_\s]+', ' ', text).strip()
+    return re.sub(rf'{SOFT_SEPARATORS}+', ' ', text).strip()
 
 
 def key(text: str) -> str:
@@ -129,10 +135,14 @@ def key(text: str) -> str:
 
     >>> key("L'Été_Indien - Live") == key('lete indien-live')
     True
+    >>> key('AC/DC') == key('AC-DC') == key('ac dc')
+    True
+    >>> key('Vol.2') == key('Vol. 2')
+    True
     """
     text = unicodedata.normalize('NFKD', text.casefold().replace("'", ''))
     text = ''.join(c for c in text if not unicodedata.combining(c))
-    return re.sub(rf'{SEPARATORS}+', ' ', text).strip()
+    return re.sub(rf'{SOFT_SEPARATORS}+', ' ', text).strip()
 
 
 def _album_index(dirs: tuple[str, ...]) -> int:
