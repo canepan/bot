@@ -53,7 +53,7 @@ def test_song_class(full_path, expected_year, expected_album, expected_artist, e
         ("Artist/1974-Album/Bonus/01-Title.mp3", None, ["disc directory 'Bonus' is not cdN, discN or diskN"]),
         ("Artist/Album/01-Title.mp3", None, ["album directory 'Album' is not <year>-<album>"]),
         ("Artist/1974-Album/Title.mp3", None, ["file name 'Title' is not <track>-<title>"]),
-        ("Artist/1974-Album/3. Title.mp3", None, ["file name '3. Title' is not <track>-<title>"]),
+        ("Artist/1974-Album/3. Title.mp3", None, []),
     ),
 )
 def test_song_layout(full_path, expected_disc, expected_problems):

@@ -1,7 +1,7 @@
 #!/mnt/opt/nicola/tools/bin/python3
 """Report music files (MP3, FLAC, M4A) whose tags are empty or don't match their path.
 
-Expected layout (spaces, underscores and dashes are interchangeable):
+Expected layout (spaces, underscores, dashes and dots are interchangeable):
 
     <artist>/<year>-<album>/[cd<N>|disc<N>|disk<N>/]<track>-<title>.<mp3|flac|m4a>
 
@@ -46,15 +46,13 @@ from tools.libs.config import ClickConfigReader
 APP_NAME = 'tags-report'
 AUDIO_EXTENSIONS = ('.mp3', '.flac', '.m4a')
 DEFAULT_EXCLUDES = ('@eaDir',)
-# strict separators for the well-formed <year>-<album>, cdN and <track>-<title> layout
-SEPARATORS = r'[-_\s]'
-# lenient separators for the loose fallback and for comparison: also '.' and '/' (the latter can't
-# appear in a path component, so only a tag carries it, e.g. "AC/DC" against the "AC-DC" directory)
-SOFT_SEPARATORS = r'[-_./\s]'
+# one separator set everywhere: dash, underscore, dot, whitespace and '/'. '/' can't appear in a
+# path component, so it only matters for comparison (a tag "AC/DC" against the "AC-DC" directory).
+SEPARATORS = r'[-_./\s]'
 ALBUM_DIR_RE = re.compile(rf'^(\d{{4}}){SEPARATORS}+(.+)$')
 DISC_DIR_RE = re.compile(rf'^(?:cd|dis[ck]){SEPARATORS}*(\d*)$', re.IGNORECASE)
 FILE_NAME_RE = re.compile(rf'^(\d+){SEPARATORS}+(.+)$')
-LOOSE_FILE_NAME_RE = re.compile(rf'^(\d+){SOFT_SEPARATORS}*(.*)$')
+LOOSE_FILE_NAME_RE = re.compile(rf'^(\d+){SEPARATORS}*(.*)$')
 # mutagen "easy" key of each checked field, the same for ID3, Vorbis comments (FLAC) and MP4 atoms
 TAG_KEYS = {
     'artist': 'artist',
@@ -127,7 +125,7 @@ def tidy(text: str) -> str:
     >>> tidy('Greatest-Hits'), tidy('AC/DC'), tidy('Vol.2')
     ('Greatest Hits', 'AC DC', 'Vol 2')
     """
-    return re.sub(rf'{SOFT_SEPARATORS}+', ' ', text).strip()
+    return re.sub(rf'{SEPARATORS}+', ' ', text).strip()
 
 
 def key(text: str) -> str:
@@ -142,7 +140,7 @@ def key(text: str) -> str:
     """
     text = unicodedata.normalize('NFKD', text.casefold().replace("'", ''))
     text = ''.join(c for c in text if not unicodedata.combining(c))
-    return re.sub(rf'{SOFT_SEPARATORS}+', ' ', text).strip()
+    return re.sub(rf'{SEPARATORS}+', ' ', text).strip()
 
 
 def _album_index(dirs: tuple[str, ...]) -> int:
